@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Ringtennis-Zähler</title>
+
+<style>
+:root {
+  --bg:#eef3f1;
+  --ink:#10262b;
+  --a:#0d5c75;
+  --b:#a8432a;
+  --line:#b9cbc7;
+}
+* {box-sizing:border-box}
+body {
+  margin:0;
+  background:var(--bg);
+  color:var(--ink);
+  font-family:Arial,sans-serif;
+}
+main {
+  max-width:480px;
+  min-height:100dvh;
+  margin:auto;
+  padding:10px;
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+}
+.side {
+  flex:1;
+  min-height:140px;
+  display:flex;
+  flex-direction:column;
+  border-radius:12px;
+  overflow:hidden;
+}
+.p0 {background:var(--a)}
+.p1 {background:var(--b)}
+.name {
+  background:rgba(0,0,0,.2);
+  border:0;
+  padding:12px;
+  color:white;
+  font-size:22px;
+  font-weight:bold;
+  text-align:center;
+  width:100%;
+}
+.score {
+  flex:1;
+  background:transparent;
+  color:white;
+  border:0;
+  font-size:clamp(65px,18vh,140px);
+  font-weight:bold;
+}
+.net {
+  text-align:center;
+  border-top:3px dashed var(--line);
+  border-bottom:3px dashed var(--line);
+  padding:8px 0;
+}
+#clock {
+  font-size:58px;
+  font-weight:bold;
+}
+#info {font-weight:bold}
+.row {display:flex;gap:8px}
+.row > * {flex:1;min-width:0}
+button,select {
+  padding:12px 8px;
+  border:1px solid var(--line);
+  border-radius:9px;
+  background:white;
+  color:#10262b;
+  font-size:16px;
+  font-weight:bold;
+  cursor:pointer;
+}
+button:disabled {opacity:.45}
+#pdf {
+  width:100%;
+  background:#176b54;
+  color:white;
+  padding:15px;
+}
+#log {
+  max-height:160px;
+  overflow:auto;
+  padding:0;
+  margin:0;
+  list-style:none;
+  font-size:14px;
+}
+#log li {
+  display:flex;
+  justify-content:space-between;
+  gap:10px;
+  border-bottom:1px solid var(--line);
+  padding:7px 2px;
+  cursor:pointer;
+}
+#sheet {
+  position:fixed;
+  bottom:0;
+  left:0;
+  right:0;
+  max-width:480px;
+  max-height:80dvh;
+  overflow:auto;
+  margin:auto;
+  background:var(--bg);
+  border-top:3px solid var(--ink);
+  padding:15px 15px 30px;
+  box-shadow:0 -5px 25px #0004;
+}
+#sheet[hidden] {display:none}
+#sheet h2 {font-size:21px}
+#sheet h3 {font-size:17px;margin-bottom:6px}
+.grid {
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:6px;
+}
+.grid button {font-size:14px}
+#skip {width:100%;margin-top:15px}
+label {font-size:14px}
+</style>
+</head>
+
+<body>
+<main>
+
+<section class="side p0" id="s0">
+  <input class="name" id="n0" maxlength="30"
+         aria-label="Name Spieler 1">
+  <button class="score" id="b0">0</button>
+</section>
+
+<div class="net" id="net">
+  <div id="info">1. Halbzeit</div>
+  <div id="clock">10:00</div>
+  <div class="row">
+    <select id="dur" aria-label="Halbzeitdauer">
+      <option value="10">2 × 10 min</option>
+      <option value="8">2 × 8 min</option>
+      <option value="6">2 × 6 min</option>
+    </select>
+    <button id="go">Start</button>
+  </div>
+</div>
+
+<section class="side p1" id="s1">
+  <input class="name" id="n1" maxlength="30"
+         aria-label="Name Spieler 2">
+  <button class="score" id="b1">0</button>
+</section>
+
+<div class="row" id="actions">
+  <button id="undo">Punkt zurück</button>
+  <button id="reset">Neues Spiel</button>
+</div>
+
+<label id="faultLabel">
+  <input type="checkbox" id="fon" checked>
+  Fehler zu Punkten erfassen
+</label>
+
+<button id="pdf">Spielbericht als PDF exportieren</button>
+
+<ul id="log"></ul>
+
+</main>
+
+<div id="sheet" role="dialog" aria-modal="true" hidden>
+  <h2 id="who"></h2>
+  <div id="faults"></div>
+  <button id="skip">Ohne Fehlerangabe schließen</button>
+</div>
+
+<script>
+"use strict";
+
+const KEY = "rtz1";
+const $ = id => document.getElementById(id);
+
+const fresh = (names=["Spieler 1","Spieler 2"],dur=10) => ({
+  names,
+  dur,
+  half:1,
+  left:dur*60000,
+  end:0,
+  started:false,
+  log:[]
+});
+
+let S = fresh();
+let audio = null;
+let faultsOn = true;
+let cur = null;
+let resetTimer = null;
+
+try {
+  const old = JSON.parse(localStorage.getItem(KEY));
+  if(old && Array.isArray(old.names) && old.dur >= 1) {
+    S = old;
+  }
+  faultsOn = localStorage.getItem("rtz-f") !== "0";
+} catch(e) {}
+
+function save() {
+  try {
+    localStorage.setItem(KEY,JSON.stringify(S));
+  } catch(e) {}
+}
+
+function name(p) {
+  return S.names[p] || "Spieler "+(p+1);
+}
+
+function left() {
+  return S.end ? Math.max(0,S.end-Date.now()) : S.left;
+}
+
+function fmt(ms) {
+  const t = Math.ceil(Math.max(0,ms)/1000);
+  return Math.floor(t/60)+":"+String(t%60).padStart(2,"0");
+}
+
+function score(p) {
+  return S.log.filter(e=>e.p===p).length;
+}
+
+function unlock() {
+  try {
+    audio = audio || new (window.AudioContext ||
+      window.webkitAudioContext)();
+    audio.resume();
+  } catch(e) {}
+}
+
+function beep() {
+  try {
+    if(audio) {
+      for(let i=0;i<3;i++) {
+        const o=audio.createOscillator();
+        const t=audio.currentTime+i*.6;
+        o.frequency.value=880;
+        o.type="square";
+        o.connect(audio.destination);
+        o.start(t);
+        o.stop(t+.4);
+      }
+    }
+  } catch(e) {}
+  if(navigator.vibrate) navigator.vibrate([400,200,400]);
+}
+
+async function awake() {
+  try {
+    if(navigator.wakeLock) {
+      await navigator.wakeLock.request("screen");
+    }
+  } catch(e) {}
+}
+
+const FAULTS = {
+  "Wurf":[
+    "Außerhalb","Netz","Pfosten","Wackelring",
+    "Von oben","Angehalten (Wurf)",
+    "Zwei Bewegungen","Fehlerhafter Wurf","Decke"
+  ],
+  "Fang":[
+    "Innerhalb","Berührt","Doppelfang",
+    "Angehalten (Fang)","Verzögerung des Abwurfs"
+  ],
+  "Aufgabe":[
+    "Übertritt (Aufgabe)","Sprungaufgabe",
+    "Verzögerung der Aufgabe"
+  ],
+  "Sonstiges":[
+    "Schrittfehler","Übertritt",
+    "Fehlerhaftes Hochspiel",
+    "Fehlerhafte Reihenfolge",
+    "Unsportliches Verhalten"
+  ]
+};
+
+function shut() {
+  $("sheet").hidden=true;
+  cur=null;
+}
+
+function ask(e) {
+  if(!faultsOn) return;
+  cur=e;
+  $("who").textContent="Fehler von "+name(1-e.p);
+  $("sheet").hidden=false;
+  $("sheet").scrollTop=0;
+}
+
+for(const [group,list] of Object.entries(FAULTS)) {
+  const h=document.createElement("h3");
+  h.textContent=group;
+
+  const grid=document.createElement("div");
+  grid.className="grid";
+
+  for(const fault of list) {
+    const btn=document.createElement("button");
+    btn.textContent=fault;
+    btn.onclick=()=>{
+      if(cur) {
+        cur.f=fault;
+        save();
+        drawLog();
+      }
+      shut();
+    };
+    grid.appendChild(btn);
+  }
+
+  $("faults").append(h,grid);
+}
+
+$("skip").onclick=shut;
+
+$("fon").checked=faultsOn;
+$("fon").onchange=e=>{
+  faultsOn=e.target.checked;
+  try {
+    localStorage.setItem("rtz-f",faultsOn?"1":"0");
+  } catch(x) {}
+  if(!faultsOn) shut();
+  drawLog();
+};
+
+for(const p of [0,1]) {
+  $("n"+p).oninput=e=>{
+    S.names[p]=e.target.value;
+    save();
+    drawLog();
+  };
+
+  $("b"+p).onclick=()=>{
+    if(!S.started || (S.half===2 && left()===0)) return;
+
+    unlock();
+
+    const e={
+      p,
+      h:S.half,
+      t:S.dur*60000-left()
+    };
+
+    S.log.push(e);
+    save();
+    draw();
+
+    if(faultsOn) ask(e);
+  };
+}
+
+function drawLog() {
+  const items=S.log.map((e,i)=>{
+    const li=document.createElement("li");
+    const a=document.createElement("span");
+    const b=document.createElement("span");
+
+    a.textContent=(i+1)+". "+name(e.p)+": "+
+      (e.f || "Punkt");
+
+    b.textContent=e.h+". HZ, "+fmt(e.t);
+
+    li.append(a,b);
+    li.tabIndex=0;
+    li.onclick=()=>ask(e);
+    li.onkeydown=k=>{
+      if(k.key==="Enter") ask(e);
+    };
+    return li;
+  }).reverse();
+
+  $("log").replaceChildren(...items);
+}
+
+function draw() {
+  const l=left();
+  const over=l===0;
+
+  for(const p of [0,1]) {
+    $("b"+p).textContent=score(p);
+    $("b"+p).disabled=!S.started ||
+      (S.half===2 && over);
+
+    if(document.activeElement!==$("n"+p)) {
+      $("n"+p).value=S.names[p];
+    }
+  }
+
+  $("s0").style.order=S.half===2?2:0;
+  $("s1").style.order=S.half===2?0:2;
+  $("net").style.order=1;
+  $("actions").style.order=3;
+  $("faultLabel").style.order=4;
+  $("pdf").style.order=5;
+  $("log").style.order=6;
+
+  $("clock").textContent=fmt(l);
+
+  $("info").textContent=over
+    ? (S.half===1?"Halbzeit: Seiten wechseln":"Spielende")
+    : S.half+". Halbzeit";
+
+  $("go").textContent=over
+    ? (S.half===1?"2. Halbzeit starten":"Zeit abgelaufen")
+    : S.end?"Pause":S.started?"Weiter":"Start";
+
+  $("go").disabled=over && S.half===2;
+  $("dur").value=S.dur;
+  $("dur").disabled=S.started;
+  $("undo").disabled=!S.log.length;
+
+  drawLog();
+}
+
+$("go").onclick=()=>{
+  unlock();
+  awake();
+
+  if(left()===0 && S.half===1) {
+    S.half=2;
+    S.left=S.dur*60000;
+    S.end=Date.now()+S.left;
+  } else if(S.end) {
+    S.left=left();
+    S.end=0;
+  } else {
+    S.end=Date.now()+S.left;
+    S.started=true;
+  }
+
+  save();
+  draw();
+};
+
+$("dur").onchange=e=>{
+  S.dur=Number(e.target.value);
+  S.left=S.dur*60000;
+  save();
+  draw();
+};
+
+$("undo").onclick=()=>{
+  shut();
+  S.log.pop();
+  save();
+  draw();
+};
+
+$("reset").onclick=()=>{
+  const b=$("reset");
+
+  if(!resetTimer) {
+    b.textContent="Wirklich löschen?";
+    resetTimer=setTimeout(()=>{
+      resetTimer=null;
+      b.textContent="Neues Spiel";
+    },3000);
+    return;
+  }
+
+  clearTimeout(resetTimer);
+  resetTimer=null;
+  b.textContent="Neues Spiel";
+
+  shut();
+  S=fresh([...S.names],S.dur);
+  save();
+  draw();
+};
+
+setInterval(()=>{
+  if(!S.end) return;
+
+  if(left()===0) {
+    S.end=0;
+    S.left=0;
+    save();
+    beep();
+    draw();
+  } else {
+    $("clock").textContent=fmt(left());
+  }
+},200);
+
+/* SPIELBERICHT UND PDF-EXPORT */
+
+function escapeHTML(value) {
+  return String(value??"").replace(/[&<>"']/g,c=>({
+    "&":"&amp;",
+    "<":"&lt;",
+    ">":"&gt;",
+    '"':"&quot;",
+    "'":"&#39;"
+  }[c]));
+}
+
+function exportReport() {
+  const playerA=name(0);
+  const playerB=name(1);
+
+  const resultA=score(0);
+  const resultB=score(1);
+
+  const created=new Date().toLocaleString("de-DE");
+
+  const status=S.half===2 && left()===0
+    ? "Spielzeit abgelaufen"
+    : S.started
+      ? "Spiel läuft / vorzeitig beendet"
+      : "Noch nicht gestartet";
+
+  const rows=S.log.map((e,i)=>`
+    <tr>
+      <td>${i+1}</td>
+      <td>${e.h}. HZ</td>
+      <td>${escapeHTML(fmt(e.t))}</td>
+      <td>${escapeHTML(name(e.p))}</td>
+      <td>${escapeHTML(name(1-e.p))}</td>
+      <td>${escapeHTML(e.f || "Nicht erfasst")}</td>
+    </tr>
+  `).join("");
+
+  const report=`
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Spielbericht Ringtennis</title>
+<style>
+@page {
+  size:A4;
+  margin:15mm;
+}
+* {box-sizing:border-box}
+body {
+  font-family:Arial,sans-serif;
+  color:#17252a;
+  font-size:12px;
+  margin:0;
+}
+h1 {
+  font-size:24px;
+  margin-bottom:8px;
+}
+h2 {
+  font-size:16px;
+  margin-top:25px;
+}
+.muted {color:#52646a}
+.result {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:12px;
+  border:2px solid #183c48;
+  border-radius:8px;
+  padding:18px;
+  margin-top:20px;
+}
+.player {
+  width:38%;
+  font-size:18px;
+  font-weight:bold;
+  overflow-wrap:anywhere;
+}
+.player:last-child {text-align:right}
+.resultscore {
+  font-size:32px;
+  font-weight:bold;
+  white-space:nowrap;
+}
+table {
+  border-collapse:collapse;
+  width:100%;
+  font-size:11px;
+}
+th,td {
+  border:1px solid #aebdc1;
+  padding:7px 5px;
+  text-align:left;
+  vertical-align:top;
+  overflow-wrap:anywhere;
+}
+th {background:#eaf0f1}
+tr {break-inside:avoid}
+footer {
+  margin-top:20px;
+  font-size:10px;
+  color:#52646a;
+}
+.toolbar {
+  background:#eaf0f1;
+  padding:12px;
+  margin-bottom:20px;
+}
+.toolbar button {
+  font-size:16px;
+  padding:10px;
+}
+@media print {
+  .toolbar {display:none}
+  body {
+    print-color-adjust:exact;
+    -webkit-print-color-adjust:exact;
+  }
+}
+</style>
+</head>
+<body>
+
+<div class="toolbar">
+  <button onclick="window.print()">
+    Drucken / als PDF speichern
+  </button>
+  <p>Im Druckdialog als PDF sichern.</p>
+</div>
+
+<h1>Spielberichtsbogen Ringtennis</h1>
+
+<div class="muted">
+  Erstellt am ${escapeHTML(created)}<br>
+  Spielzeit: 2 × ${escapeHTML(S.dur)} Minuten<br>
+  Status: ${escapeHTML(status)}
+</div>
+
+<div class="result">
+  <div class="player">${escapeHTML(playerA)}</div>
+  <div class="resultscore">
+    ${resultA} : ${resultB}
+  </div>
+  <div class="player">${escapeHTML(playerB)}</div>
+</div>
+
+<h2>Punkt- und Fehlerprotokoll</h2>
+
+<table>
+<thead>
+<tr>
+  <th>Nr.</th>
+  <th>Halbzeit</th>
+  <th>Zeitpunkt</th>
+  <th>Punkt für</th>
+  <th>Fehler von</th>
+  <th>Fehlerart</th>
+</tr>
+</thead>
+<tbody>
+${rows || '<tr><td colspan="6">Keine Punkte erfasst.</td></tr>'}
+</tbody>
+</table>
+
+<footer>
+  Zeitpunkt = verstrichene Spielzeit innerhalb der
+  jeweiligen Halbzeit.<br>
+  „Nicht erfasst“ bedeutet, dass für diesen Punkt
+  keine Fehlerart ausgewählt wurde.
+</footer>
+
+</body>
+</html>
+`;
+
+  const win=window.open("","_blank");
+
+  if(!win) {
+    alert(
+      "Bitte Pop-ups erlauben, damit der Spielbericht geöffnet werden kann."
+    );
+    return;
+  }
+
+  win.document.open();
+  win.document.write(report);
+  win.document.close();
+}
+
+$("pdf").onclick=exportReport;
+
+draw();
+</script>
+</body>
+</html>
